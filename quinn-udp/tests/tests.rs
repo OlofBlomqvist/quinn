@@ -1,5 +1,11 @@
+#[cfg(apple)]
+use std::io::{self, IoSlice};
 #[cfg(not(any(target_os = "openbsd", target_os = "netbsd", solarish)))]
 use std::net::{SocketAddr, SocketAddrV6};
+#[cfg(apple)]
+use std::os::fd::AsRawFd;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use std::time::Duration;
 use std::{
     io::IoSliceMut,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV4, UdpSocket},
@@ -7,6 +13,8 @@ use std::{
 };
 
 use quinn_udp::{EcnCodepoint, RecvMeta, Transmit, UdpSocketState};
+#[cfg(apple)]
+use socket2::MsgHdr;
 use socket2::Socket;
 
 #[test]
@@ -96,7 +104,7 @@ fn ecn_v4() {
 #[test]
 #[cfg(not(any(target_os = "openbsd", target_os = "netbsd", solarish)))]
 fn ecn_v6_dualstack() {
-    let recv = socket2::Socket::new(
+    let recv = Socket::new(
         socket2::Domain::IPV6,
         socket2::Type::DGRAM,
         Some(socket2::Protocol::UDP),
@@ -142,7 +150,7 @@ fn ecn_v6_dualstack() {
 #[test]
 #[cfg(not(any(target_os = "openbsd", target_os = "netbsd", solarish)))]
 fn ecn_v4_mapped_v6() {
-    let send = socket2::Socket::new(
+    let send = Socket::new(
         socket2::Domain::IPV6,
         socket2::Type::DGRAM,
         Some(socket2::Protocol::UDP),
@@ -218,13 +226,13 @@ fn socket_buffers() {
         1 // Everyone else is sane.
     };
 
-    let send = socket2::Socket::new(
+    let send = Socket::new(
         socket2::Domain::IPV4,
         socket2::Type::DGRAM,
         Some(socket2::Protocol::UDP),
     )
     .unwrap();
-    let recv = socket2::Socket::new(
+    let recv = Socket::new(
         socket2::Domain::IPV4,
         socket2::Type::DGRAM,
         Some(socket2::Protocol::UDP),
@@ -359,6 +367,26 @@ fn test_send_recv(send: &Socket, recv: &Socket, transmit: Transmit<'_>) {
         } else {
             assert_eq!(meta.ecn, transmit.ecn);
         }
+
+        // On Linux and Android, we expect the kernel to provide a receive timestamp
+        // since we explicitly enabled `SO_TIMESTAMPNS`.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            assert!(
+                meta.timestamp.is_some(),
+                "Kernel timestamp should be present on Linux/Android"
+            );
+            assert!(
+                meta.timestamp.unwrap() > Duration::ZERO,
+                "Kernel timestamp should be non-zero"
+            );
+        }
+
+        // On other platforms, the timestamp should remain `None`.
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            assert!(meta.timestamp.is_none());
+        }
     }
     assert_eq!(datagrams, expected_datagrams);
 }
@@ -460,4 +488,231 @@ fn apple_fast_datapath() {
         total_received += received_segments;
     }
     assert_eq!(total_received, segments, "should receive all segments");
+}
+
+#[test]
+#[cfg(apple)]
+fn sndbuf_cmsg_boundary() {
+    let send = Socket::from(UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap());
+    let recv = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
+    let dst = recv.local_addr().unwrap();
+    send.set_nonblocking(true).unwrap();
+
+    let _ = send.set_send_buffer_size(9216);
+    let sndbuf = send.send_buffer_size().unwrap();
+    let clen = tclass_cmsg_space();
+
+    let payload = vec![0u8; sndbuf];
+    for attempt in 1..=3 {
+        match raw_send_with_tclass_cmsg(&send, dst, &payload) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => wait_writable(&send),
+            other => panic!(
+                "expected macOS SO_SNDBUF/cmsg kernel bug to reproduce on attempt {attempt}, got {other:?}"
+            ),
+        }
+    }
+
+    let state = UdpSocketState::new((&send).into()).unwrap();
+    assert_min_sndbuf_enforced(&state, &send, dst, clen);
+}
+
+/// Asserts `UdpSocketState`'s `SO_SNDBUF` floor holds on `sendmsg_x`.
+#[test]
+#[cfg(apple_fast)]
+fn sndbuf_cmsg_boundary_fast_path() {
+    let send = Socket::from(UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap());
+    let recv = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
+    let dst = recv.local_addr().unwrap();
+    send.set_nonblocking(true).unwrap();
+
+    let state = UdpSocketState::new((&send).into()).unwrap();
+    // SAFETY: assumes sendmsg_x is available on the macOS test host.
+    unsafe { state.set_apple_fast_path() };
+    assert_min_sndbuf_enforced(&state, &send, dst, tclass_cmsg_space());
+}
+
+/// Asserts `UdpSocketState`'s `SO_SNDBUF` floor holds on `send`.
+#[cfg(apple)]
+fn assert_min_sndbuf_enforced(state: &UdpSocketState, send: &Socket, dst: SocketAddr, clen: usize) {
+    let _ = state.set_send_buffer_size(send.into(), 1);
+    let sndbuf = state.send_buffer_size(send.into()).unwrap();
+    assert!(sndbuf >= 65535 + clen);
+
+    let transmit = Transmit {
+        destination: dst,
+        ecn: Some(EcnCodepoint::Ect0),
+        contents: &vec![0u8; 60_000],
+        segment_size: None,
+        src_ip: None,
+    };
+    match state.try_send(send.into(), &transmit) {
+        Ok(()) => {}
+        Err(e) if e.raw_os_error() == Some(libc::EMSGSIZE) => {}
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+            panic!("regressed: permanently stuck EWOULDBLOCK sending a large datagram")
+        }
+        Err(e) => panic!("unexpected error: {e}"),
+    }
+}
+
+/// Sends `payload` with an `IPV6_TCLASS` cmsg attached via `Socket::sendmsg`.
+#[cfg(apple)]
+fn raw_send_with_tclass_cmsg(sock: &Socket, dst: SocketAddr, payload: &[u8]) -> io::Result<()> {
+    let addr = socket2::SockAddr::from(dst);
+    let iov = [IoSlice::new(payload)];
+
+    let mut cbuf = AlignedCmsgBuf([0u8; 32]); // room for one aligned c_int cmsg
+    let mut scratch: libc::msghdr = unsafe { std::mem::zeroed() };
+    scratch.msg_control = cbuf.0.as_mut_ptr() as *mut _;
+    scratch.msg_controllen = tclass_cmsg_space() as _;
+    unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(&scratch);
+        (*cmsg).cmsg_level = libc::IPPROTO_IPV6;
+        (*cmsg).cmsg_type = libc::IPV6_TCLASS;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(size_of::<libc::c_int>() as _) as _;
+        std::ptr::write(
+            libc::CMSG_DATA(cmsg) as *mut libc::c_int,
+            EcnCodepoint::Ect0 as libc::c_int,
+        );
+    }
+
+    let msg = MsgHdr::new()
+        .with_addr(&addr)
+        .with_buffers(&iov)
+        .with_control(&cbuf.0[..tclass_cmsg_space()]);
+    sock.sendmsg(&msg, 0).map(|_| ())
+}
+
+/// Blocks (via `poll()`) until `sock` reports `POLLOUT`, or panics after 2s.
+#[cfg(apple)]
+fn wait_writable(sock: &Socket) {
+    let mut pfd = libc::pollfd {
+        fd: sock.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    let n = unsafe { libc::poll(&mut pfd, 1, 2000) };
+    assert!(n != 0, "poll() itself timed out waiting for POLLOUT");
+}
+
+#[cfg(apple)]
+fn tclass_cmsg_space() -> usize {
+    unsafe { libc::CMSG_SPACE(size_of::<libc::c_int>() as _) as usize }
+}
+
+#[cfg(apple)]
+#[repr(align(8))]
+struct AlignedCmsgBuf([u8; 32]);
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn recv_transport_error() {
+    let sock = Socket::from(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
+
+    let state = UdpSocketState::new((&sock).into()).unwrap();
+
+    // Pick an unused port by binding then dropping.
+    let unused_port = {
+        let tmp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        tmp.local_addr().unwrap().port()
+    };
+
+    let dst = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, unused_port));
+
+    state
+        .try_send(
+            (&sock).into(),
+            &Transmit {
+                destination: dst,
+                ecn: None,
+                contents: b"hello",
+                segment_size: None,
+                src_ip: None,
+            },
+        )
+        .unwrap();
+
+    let mut received = None;
+    for _ in 0..100 {
+        match state.recv_transport_error((&sock).into()) {
+            Ok(Some(err)) => {
+                received = Some(err);
+                break;
+            }
+            _ => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    let err = received.expect("ICMP Port Unreachable was not received");
+
+    assert!(
+        matches!(err.payload, quinn_udp::TransportErrorPayload::Unreachable),
+        "expected ICMP destination unreachable transport error"
+    );
+    assert_eq!(
+        err.raw_errno,
+        libc::ECONNREFUSED,
+        "unexpected errno decoded from MSG_ERRQUEUE"
+    );
+    // Linux may report port 0 in SO_EE_OFFENDER for ICMP errors.
+    if let Some(addr) = err.addr {
+        assert_eq!(
+            addr.ip(),
+            dst.ip(),
+            "decoded offender IP does not match destination"
+        );
+    }
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn recv_transport_error_ipv6() {
+    let sock = Socket::from(UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap());
+
+    let state = UdpSocketState::new((&sock).into()).unwrap();
+
+    let unused_port = {
+        let tmp = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
+        tmp.local_addr().unwrap().port()
+    };
+
+    let dst = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, unused_port, 0, 0));
+
+    state
+        .try_send(
+            (&sock).into(),
+            &Transmit {
+                destination: dst,
+                ecn: None,
+                contents: b"hello",
+                segment_size: None,
+                src_ip: None,
+            },
+        )
+        .unwrap();
+
+    let mut received = None;
+
+    for _ in 0..100 {
+        if let Ok(Some(err)) = state.recv_transport_error((&sock).into()) {
+            received = Some(err);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let err = received.expect("ICMPv6 Port Unreachable not received");
+
+    assert!(matches!(
+        err.payload,
+        quinn_udp::TransportErrorPayload::Unreachable
+    ));
+
+    assert_eq!(err.raw_errno, libc::ECONNREFUSED);
+
+    if let Some(addr) = err.addr {
+        assert_eq!(addr.ip(), dst.ip());
+    }
 }
