@@ -1110,10 +1110,13 @@ impl Connection {
                 remaining,
                 extra_data,
             }) => {
-                // Attach extra data to connection if not already set
+                // Attach extra data to connection if not already set. A later datagram may
+                // replace it, but only once it authenticates (see the end of this arm).
+                let mut extra_data = extra_data;
                 if self.extra_data.is_none() && extra_data.is_some() {
-                    self.extra_data = extra_data;
+                    self.extra_data = extra_data.take();
                 }
+                let authed_before = self.total_authed_packets;
                 // If this packet could initiate a migration and we're a client or a server that
                 // forbids migration, drop the datagram. This could be relaxed to heuristically
                 // permit NAT-rebinding-like migration.
@@ -1138,6 +1141,20 @@ impl Connection {
                 if let Some(data) = remaining {
                     self.stats.udp_rx.bytes += data.len() as u64;
                     self.handle_coalesced(now, remote, ecn, data);
+                }
+
+                // The extra data follows the peer: a datagram that carried at least one
+                // authenticated, non-duplicate packet and arrived on the current path replaces
+                // it when its bytes differ. A forged or replayed datagram never authenticates
+                // a new packet, so it cannot move it. Equal bytes keep the stored value, so
+                // the common case costs one compare and no allocation.
+                if let Some(new) = extra_data {
+                    if self.total_authed_packets != authed_before
+                        && remote == self.path.remote
+                        && self.extra_data.as_deref() != Some(new.as_slice())
+                    {
+                        self.extra_data = Some(new);
+                    }
                 }
 
                 self.config.qlog_sink.emit_recovery_metrics(
