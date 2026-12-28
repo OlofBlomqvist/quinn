@@ -301,6 +301,9 @@ pub(super) struct TestEndpoint {
     pub(super) capture_inbound_packets: bool,
     pub(super) handle_incoming: Box<dyn FnMut(&Incoming) -> IncomingConnectionBehavior>,
     pub(super) waiting_incoming: Vec<Incoming>,
+    /// Extra data handed to the endpoint with every inbound datagram, as a load
+    /// balancer's header would be
+    pub(super) inbound_extra_data: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Copy, Clone)]
@@ -345,6 +348,7 @@ impl TestEndpoint {
             capture_inbound_packets: false,
             handle_incoming: Box::new(|_| IncomingConnectionBehavior::Accept),
             waiting_incoming: Vec::new(),
+            inbound_extra_data: None,
         }
     }
 
@@ -367,10 +371,15 @@ impl TestEndpoint {
 
         while self.inbound.front().is_some_and(|x| x.0 <= now) {
             let (recv_time, ecn, packet) = self.inbound.pop_front().unwrap();
-            if let Some(event) = self
-                .endpoint
-                .handle(recv_time, remote, None, ecn, packet, &mut buf, None)
-            {
+            if let Some(event) = self.endpoint.handle(
+                recv_time,
+                remote,
+                None,
+                ecn,
+                packet,
+                &mut buf,
+                self.inbound_extra_data.clone(),
+            ) {
                 match event {
                     DatagramEvent::NewConnection(incoming) => {
                         match (self.handle_incoming)(&incoming) {

@@ -1550,6 +1550,80 @@ fn migration() {
     );
 }
 
+#[test]
+fn extra_data_follows_the_latest_authenticated_datagram() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    pair.server.inbound_extra_data = Some(b"first".to_vec());
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive();
+    assert_eq!(
+        pair.server_conn_mut(server_ch).extra_data(),
+        Some(&b"first"[..])
+    );
+
+    // A load balancer in front of the server now stamps a different client address
+    // (a NAT rebinding it saw), while the datagrams still reach the server from the LB.
+    pair.server.inbound_extra_data = Some(b"rebound".to_vec());
+    pair.client_conn_mut(client_ch).ping();
+    pair.drive();
+    assert_eq!(
+        pair.server_conn_mut(server_ch).extra_data(),
+        Some(&b"rebound"[..])
+    );
+}
+
+/// One datagram the client sends after the handshake, as it would arrive at the server.
+fn next_client_datagram(pair: &mut Pair, client_ch: ConnectionHandle) -> BytesMut {
+    pair.client_conn_mut(client_ch).ping();
+    pair.client.drive(pair.time, pair.server.addr);
+    let mut datagrams = pair.client.outbound.drain(..);
+    let (_, buffer) = datagrams.next().expect("the client sends its ping");
+    assert!(datagrams.next().is_none());
+    buffer.as_ref().into()
+}
+
+#[test]
+fn extra_data_is_not_moved_by_a_datagram_that_does_not_authenticate() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    pair.server.inbound_extra_data = Some(b"first".to_vec());
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive();
+
+    // A forged datagram: the client's packet with its AEAD tag broken.
+    let genuine = next_client_datagram(&mut pair, client_ch);
+    let mut forged = genuine.clone();
+    *forged.last_mut().unwrap() ^= 0xff;
+    pair.server.inbound_extra_data = Some(b"spoofed".to_vec());
+    pair.server.inbound.push_back((pair.time, None, forged));
+    pair.server.drive(pair.time, pair.client.addr);
+    assert_eq!(
+        pair.server_conn_mut(server_ch).extra_data(),
+        Some(&b"first"[..])
+    );
+
+    // The genuine datagram authenticates, under the same header the connection has.
+    pair.server.inbound_extra_data = Some(b"first".to_vec());
+    pair.server
+        .inbound
+        .push_back((pair.time, None, genuine.clone()));
+    pair.server.drive(pair.time, pair.client.addr);
+    assert_eq!(
+        pair.server_conn_mut(server_ch).extra_data(),
+        Some(&b"first"[..])
+    );
+
+    // A replay of it under another header is a duplicate and authenticates nothing new.
+    pair.server.inbound_extra_data = Some(b"spoofed".to_vec());
+    pair.server.inbound.push_back((pair.time, None, genuine));
+    pair.server.drive(pair.time, pair.client.addr);
+    assert_eq!(
+        pair.server_conn_mut(server_ch).extra_data(),
+        Some(&b"first"[..])
+    );
+}
+
 fn test_flow_control(config: TransportConfig, window_size: usize) {
     let _guard = subscribe();
     let mut pair = Pair::new(
