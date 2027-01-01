@@ -1624,6 +1624,49 @@ fn extra_data_is_not_moved_by_a_datagram_that_does_not_authenticate() {
     );
 }
 
+#[test]
+fn unread_bulk_stream_data_keeps_the_connection_open() {
+    // A server whose application has not read a stream yet buffers up to the stream's
+    // receive window. Several MB of full-size packets on one stream is ordinary data, not a
+    // gap flood, and must not close the connection.
+    let _guard = subscribe();
+    const WINDOW: u32 = 8 * 1024 * 1024;
+    let mut transport = TransportConfig::default();
+    transport.stream_receive_window(VarInt::from_u32(WINDOW));
+    transport.receive_window(VarInt::from_u32(2 * WINDOW));
+    let mut pair = Pair::new(
+        Default::default(),
+        ServerConfig {
+            transport: Arc::new(transport),
+            ..server_config()
+        },
+    );
+    let (client_ch, server_ch) = pair.connect();
+    let msg = vec![0xAB; 6 * 1024 * 1024];
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    let mut written = 0;
+    while written < msg.len() {
+        written += pair
+            .client_send(client_ch, s)
+            .write(&msg[written..])
+            .expect("the window admits the whole message");
+        pair.drive();
+    }
+    pair.drive();
+    assert!(!pair.server_conn_mut(server_ch).is_closed());
+    assert!(!pair.client_conn_mut(client_ch).is_closed());
+
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream) if stream == s);
+    let mut recv = pair.server_recv(server_ch, s);
+    let mut chunks = recv.read(true).unwrap();
+    let mut cursor = 0;
+    while let Ok(Some(chunk)) = chunks.next(usize::MAX) {
+        cursor += chunk.bytes.len();
+    }
+    let _ = chunks.finalize();
+    assert_eq!(cursor, msg.len());
+}
+
 fn test_flow_control(config: TransportConfig, window_size: usize) {
     let _guard = subscribe();
     let mut pair = Pair::new(

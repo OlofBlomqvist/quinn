@@ -114,7 +114,7 @@ impl Assembler {
             let size = chunk.bytes.len();
             offset = chunk.offset + size as u64;
             self.buffered += size;
-            if !chunk.defragmented {
+            if !chunk.is_kept_in_place() {
                 fragmented_buffered += size;
             }
         }
@@ -122,11 +122,16 @@ impl Assembler {
         let mut buffer = BytesMut::with_capacity(fragmented_buffered);
         let mut offset = 0;
         for chunk in buffers.into_iter().rev() {
-            if chunk.defragmented {
-                // bytes might be empty after try_mark_defragment
-                if !chunk.bytes.is_empty() {
-                    self.data.push(chunk);
+            // bytes might be empty after try_mark_defragment
+            if chunk.bytes.is_empty() {
+                continue;
+            }
+            if chunk.is_kept_in_place() {
+                if !buffer.is_empty() {
+                    self.data
+                        .push(Buffer::new_defragmented(offset, buffer.split().freeze()));
                 }
+                self.data.push(chunk);
                 continue;
             }
             // Overlap is resolved by try_mark_defragment
@@ -281,6 +286,11 @@ impl Buffer {
         }
     }
 
+    /// Whether compaction keeps this chunk as it is rather than copying it into a merged span
+    fn is_kept_in_place(&self) -> bool {
+        self.defragmented && self.bytes.len() >= KEEP_IN_PLACE
+    }
+
     /// Discards data before `offset` and flags `self` as defragmented if it has good utilization
     fn try_mark_defragment(&mut self, offset: u64) {
         let duplicate = offset.saturating_sub(self.offset) as usize;
@@ -362,6 +372,15 @@ const MAX_CHUNKS: usize = 1024;
 /// Above `MAX_CHUNKS` so a flood of mergeable frames cannot force a defragmentation
 /// per frame.
 const COMPACT_THRESHOLD: usize = 2 * MAX_CHUNKS;
+
+/// Size from which a defragmented chunk is kept in place by compaction instead of being
+/// copied into a merged span with its contiguous neighbours
+///
+/// Smaller chunks, such as one full-size packet each, are merged, so in-order data the
+/// application has not read yet does not count as thousands of spans. A chunk this large
+/// is usually an earlier merge; keeping it means compaction copies each byte at most once,
+/// and the flow-control window bounds how many such chunks a stream can hold.
+const KEEP_IN_PLACE: usize = 64 * 1024;
 
 #[cfg(test)]
 mod test {
@@ -742,6 +761,78 @@ mod test {
         assert!(
             max_len > MAX_CHUNKS,
             "buffer compacted on every frame (max observed len {max_len})"
+        );
+    }
+
+    /// Payload of one full-size 1-RTT packet and the STREAM frame it carries
+    const PACKET_PAYLOAD: usize = 1232;
+    const FRAME_DATA: usize = 1200;
+
+    #[test]
+    fn unread_in_order_bulk_data_is_not_rejected() {
+        // A peer streams full-size packets while the application does not read yet, as when
+        // the stream's consumer is slower than the sender. Each packet is one well-utilized
+        // chunk; several MB of them is ordinary flow-controlled data, not a gap flood.
+        let data = Bytes::from(vec![7u8; FRAME_DATA]);
+        let mut x = Assembler::new();
+        let chunks = 4 * COMPACT_THRESHOLD; // ~9.8 MB
+        for i in 0..chunks {
+            x.insert((i * FRAME_DATA) as u64, data.clone(), PACKET_PAYLOAD)
+                .expect("in-order data must not be rejected");
+            assert!(
+                x.data.len() <= COMPACT_THRESHOLD + 1,
+                "chunk count {} exceeded the bound",
+                x.data.len()
+            );
+        }
+        let mut read = 0;
+        while let Some(chunk) = x.read(usize::MAX, true) {
+            assert_eq!(chunk.offset, read as u64);
+            read += chunk.bytes.len();
+        }
+        assert_eq!(read, chunks * FRAME_DATA);
+    }
+
+    #[test]
+    fn unread_bulk_data_behind_a_lost_packet_is_not_rejected() {
+        // The same, but the first packet is lost: nothing is readable until it is retransmitted.
+        let data = Bytes::from(vec![7u8; FRAME_DATA]);
+        let mut x = Assembler::new();
+        let chunks = 4 * COMPACT_THRESHOLD;
+        for i in 1..chunks {
+            x.insert((i * FRAME_DATA) as u64, data.clone(), PACKET_PAYLOAD)
+                .expect("data behind one gap must not be rejected");
+        }
+        assert_eq!(next(&mut x, usize::MAX), None);
+        x.insert(0, data.clone(), PACKET_PAYLOAD).unwrap();
+        let mut read = 0;
+        while let Some(chunk) = x.read(usize::MAX, true) {
+            assert_eq!(chunk.offset, read as u64);
+            read += chunk.bytes.len();
+        }
+        assert_eq!(read, chunks * FRAME_DATA);
+    }
+
+    #[test]
+    fn compaction_copies_each_byte_at_most_once() {
+        // A long unread in-order stream is compacted repeatedly; a span already merged into a
+        // large buffer must be kept in place, not copied again on every later compaction.
+        let data = Bytes::from(vec![7u8; FRAME_DATA]);
+        let mut x = Assembler::new();
+        for i in 0..(8 * COMPACT_THRESHOLD) {
+            x.insert((i * FRAME_DATA) as u64, data.clone(), PACKET_PAYLOAD)
+                .unwrap();
+        }
+        // Each compaction leaves one large merged span; none is split or re-merged.
+        let spans = x.data.len();
+        assert!(spans <= COMPACT_THRESHOLD + 1, "{spans} chunks kept");
+        assert!(
+            x.data
+                .iter()
+                .filter(|b| b.bytes.len() >= KEEP_IN_PLACE)
+                .count()
+                <= 8,
+            "merged spans were re-merged or split"
         );
     }
 
